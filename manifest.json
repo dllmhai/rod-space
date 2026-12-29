@@ -1,0 +1,25 @@
+{
+  "name": "rod-space 临时加密空间",
+  "short_name": "rod-space",
+  "description": "零后端、端到端加密的个人跨端临时文件与剪贴板空间 PWA",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='42' fill='%230f172a'/%3E%3Cpath d='M96 34L146 60V104C146 135 124 156 96 164C68 156 46 135 46 104V60L96 34Z' fill='none' stroke='%2338bdf8' stroke-width='12' stroke-linejoin='round'/%3E%3Ccircle cx='96' cy='96' r='16' fill='%2338bdf8'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230f172a'/%3E%3Cpath d='M256 90L390 160V276C390 360 330 416 256 438C182 416 122 360 122 276V160L256 90Z' fill='none' stroke='%2338bdf8' stroke-width='30' stroke-linejoin='round'/%3E%3Ccircle cx='256' cy='256' r='42' fill='%2338bdf8'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
