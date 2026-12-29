@@ -532,12 +532,12 @@ export class SpaceManager {
       { immediatePush: true }
     );
 
-    await this._storage.deleteBlob(this._localBlobKey(spaceId, itemId));
-
-    const targetBlobPath = options.blobPath || this._blobRemotePath(spaceId, itemId);
-    this._driver.deleteResource(targetBlobPath).catch((err) => {
-      if (this._telemetry) this._telemetry.recordError(err, 'space.item.remote_delete');
-    });
+    if (typeof options.blobPath === 'string' && options.blobPath.length > 0) {
+      await this._storage.deleteBlob(this._localBlobKey(spaceId, itemId));
+      this._driver.deleteResource(options.blobPath).catch((err) => {
+        if (this._telemetry) this._telemetry.recordError(err, 'space.item.remote_delete');
+      });
+    }
   }
 
   // =========================================================================

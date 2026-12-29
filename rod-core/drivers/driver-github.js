@@ -5,6 +5,7 @@
  * Key guarantees:
  * - cache: 'no-store' + dynamic _t query parameter on all reads
  * - If-None-Match ETag 304 zero-quota sniffing
+ * - Per-driver sequential write queue (_enqueueWrite) to prevent Git branch HEAD 409 races
  * - Native XMLHttpRequest for real upload/download percentage progress
  * - CORS-safe header extraction via getAllResponseHeaders() + commit.committer.date clock fallback
  * - Transparent Base64 handling + raw media type support for >1MB binaries
@@ -52,6 +53,21 @@ export class GitHubStorageDriver {
     this._branch = String(branch || 'main').trim();
     this._apiBase = String(apiBase || 'https://api.github.com').replace(/\/+$/, '');
     this._telemetry = telemetry || null;
+    /** @private Serialize all branch-mutating operations (PUT/DELETE) to avoid Git ref 409 races */
+    this._writeQueue = Promise.resolve();
+  }
+
+  /**
+   * Enqueue a branch-mutating task so local PUT/DELETE calls never race on refs/heads/{branch}.
+   * @private
+   * @template T
+   * @param {() => Promise<T>} taskFn
+   * @returns {Promise<T>}
+   */
+  _enqueueWrite(taskFn) {
+    const run = this._writeQueue.then(taskFn, taskFn);
+    this._writeQueue = run.then(() => {}, () => {});
+    return run;
   }
 
   /**
@@ -99,7 +115,6 @@ export class GitHubStorageDriver {
       const bytes = RodCrypto.fromBase64(json.content);
       content = TEXT_DECODER.decode(bytes);
     } else if (sha) {
-      // Fallback for text files > 1MB via Git Blobs raw endpoint
       const blobRes = await this._fetch(
         `${this._apiBase}/repos/${encodeURIComponent(this._owner)}/${encodeURIComponent(this._repo)}/git/blobs/${encodeURIComponent(sha)}?_t=${Date.now()}`,
         {
@@ -127,53 +142,55 @@ export class GitHubStorageDriver {
   }
 
   /**
-   * Create or update a UTF-8 text resource. Throws 409 on SHA conflict.
+   * Create or update a UTF-8 text resource (serialized via write queue). Throws 409 on SHA conflict.
    * @param {string} path
    * @param {string} content
    * @param {{ baseSha?: string | null, message?: string, signal?: AbortSignal }} [options]
    */
-  async writeText(path, content, options = {}) {
-    const cleanPath = this._normalizePath(path);
-    const url = this._buildContentsUrl(cleanPath, false);
-    const bytes = TEXT_ENCODER.encode(String(content));
-    const encodedContent = RodCrypto.toBase64(bytes);
+  writeText(path, content, options = {}) {
+    return this._enqueueWrite(async () => {
+      const cleanPath = this._normalizePath(path);
+      const url = this._buildContentsUrl(cleanPath, false);
+      const bytes = TEXT_ENCODER.encode(String(content));
+      const encodedContent = RodCrypto.toBase64(bytes);
 
-    const body = {
-      message: options.message || `RoD sync update: ${cleanPath}`,
-      content: encodedContent,
-      branch: this._branch
-    };
-    if (options.baseSha) {
-      body.sha = options.baseSha;
-    }
+      const body = {
+        message: options.message || `RoD sync update: ${cleanPath}`,
+        content: encodedContent,
+        branch: this._branch
+      };
+      if (options.baseSha) {
+        body.sha = options.baseSha;
+      }
 
-    const startMs = performance.now();
-    const res = await this._fetch(url, {
-      method: 'PUT',
-      headers: {
-        ...this._buildHeaders('application/vnd.github+json'),
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(body),
-      cache: 'no-store',
-      signal: options.signal
-    }, cleanPath);
-    const rttMs = Math.round(performance.now() - startMs);
-    const headerDate = this._parseServerDate(res.headers.get('date'));
+      const startMs = performance.now();
+      const res = await this._fetch(url, {
+        method: 'PUT',
+        headers: {
+          ...this._buildHeaders('application/vnd.github+json'),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify(body),
+        cache: 'no-store',
+        signal: options.signal
+      }, cleanPath);
+      const rttMs = Math.round(performance.now() - startMs);
+      const headerDate = this._parseServerDate(res.headers.get('date'));
 
-    if (!res.ok) {
-      await this._throwHttpError(res, cleanPath, { treat422ShaAsConflict: true });
-    }
+      if (!res.ok) {
+        await this._throwHttpError(res, cleanPath, { treat422ShaAsConflict: true });
+      }
 
-    const json = await res.json();
-    const commitDate = this._parseServerDate(json?.commit?.committer?.date || json?.commit?.author?.date);
+      const json = await res.json();
+      const commitDate = this._parseServerDate(json?.commit?.committer?.date || json?.commit?.author?.date);
 
-    return {
-      sha: json?.content?.sha || '',
-      etag: res.headers.get('etag') || null,
-      serverDate: headerDate ?? commitDate,
-      rttMs
-    };
+      return {
+        sha: json?.content?.sha || '',
+        etag: res.headers.get('etag') || null,
+        serverDate: headerDate ?? commitDate,
+        rttMs
+      };
+    });
   }
 
   /**
@@ -233,73 +250,73 @@ export class GitHubStorageDriver {
   }
 
   /**
-   * Upload an immutable binary object using native XMLHttpRequest for real upload progress.
-   * Transparently encodes binary payload to Base64 for GitHub Contents API.
+   * Upload an immutable binary object using native XMLHttpRequest (serialized via write queue).
    * @param {string} path
    * @param {ArrayBuffer | Uint8Array | Blob} data
    * @param {{ baseSha?: string | null, message?: string, onProgress?: (info: { loaded: number, total: number, percent: number }) => void, signal?: AbortSignal }} [options]
    */
-  async uploadBinary(path, data, options = {}) {
-    const cleanPath = this._normalizePath(path);
-    const url = this._buildContentsUrl(cleanPath, false);
+  uploadBinary(path, data, options = {}) {
+    return this._enqueueWrite(async () => {
+      const cleanPath = this._normalizePath(path);
+      const url = this._buildContentsUrl(cleanPath, false);
 
-    let buffer;
-    if (data instanceof Blob) {
-      buffer = await data.arrayBuffer();
-    } else if (data instanceof Uint8Array || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-      buffer = data;
-    } else {
-      throw new TypeError('uploadBinary expects ArrayBuffer, Uint8Array, or Blob.');
-    }
+      let buffer;
+      if (data instanceof Blob) {
+        buffer = await data.arrayBuffer();
+      } else if (data instanceof Uint8Array || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        buffer = data;
+      } else {
+        throw new TypeError('uploadBinary expects ArrayBuffer, Uint8Array, or Blob.');
+      }
 
-    const encodedContent = RodCrypto.toBase64(buffer);
-    const payload = JSON.stringify({
-      message: options.message || `RoD binary upload: ${cleanPath}`,
-      content: encodedContent,
-      branch: this._branch,
-      ...(options.baseSha ? { sha: options.baseSha } : {})
+      const encodedContent = RodCrypto.toBase64(buffer);
+      const payload = JSON.stringify({
+        message: options.message || `RoD binary upload: ${cleanPath}`,
+        content: encodedContent,
+        branch: this._branch,
+        ...(options.baseSha ? { sha: options.baseSha } : {})
+      });
+
+      const startMs = performance.now();
+      const xhrResult = await this._xhrRequest({
+        method: 'PUT',
+        url,
+        headers: {
+          ...this._buildHeaders('application/vnd.github+json'),
+          'Content-Type': 'application/json'
+        },
+        body: payload,
+        responseType: 'text',
+        onUploadProgress: options.onProgress,
+        signal: options.signal,
+        path: cleanPath
+      });
+      const rttMs = Math.round(performance.now() - startMs);
+      const headerDate = this._parseServerDate(xhrResult.dateHeader);
+
+      if (xhrResult.status < 200 || xhrResult.status >= 300) {
+        this._throwXhrError(xhrResult.status, xhrResult.responseText, cleanPath, true);
+      }
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(xhrResult.responseText);
+      } catch (_) {
+        parsed = null;
+      }
+
+      const commitDate = this._parseServerDate(parsed?.commit?.committer?.date || parsed?.commit?.author?.date);
+
+      return {
+        sha: parsed?.content?.sha || '',
+        serverDate: headerDate ?? commitDate,
+        rttMs
+      };
     });
-
-    const startMs = performance.now();
-    const xhrResult = await this._xhrRequest({
-      method: 'PUT',
-      url,
-      headers: {
-        ...this._buildHeaders('application/vnd.github+json'),
-        'Content-Type': 'application/json'
-      },
-      body: payload,
-      responseType: 'text',
-      onUploadProgress: options.onProgress,
-      signal: options.signal,
-      path: cleanPath
-    });
-    const rttMs = Math.round(performance.now() - startMs);
-    const headerDate = this._parseServerDate(xhrResult.dateHeader);
-
-    if (xhrResult.status < 200 || xhrResult.status >= 300) {
-      this._throwXhrError(xhrResult.status, xhrResult.responseText, cleanPath, true);
-    }
-
-    let parsed = null;
-    try {
-      parsed = JSON.parse(xhrResult.responseText);
-    } catch (_) {
-      parsed = null;
-    }
-
-    const commitDate = this._parseServerDate(parsed?.commit?.committer?.date || parsed?.commit?.author?.date);
-
-    return {
-      sha: parsed?.content?.sha || '',
-      serverDate: headerDate ?? commitDate,
-      rttMs
-    };
   }
 
   /**
    * Download a binary object via raw media type using native XMLHttpRequest for real download progress.
-   * Supports files > 1MB seamlessly.
    * @param {string} path
    * @param {{ onProgress?: (info: { loaded: number, total: number, percent: number }) => void, signal?: AbortSignal }} [options]
    */
@@ -345,80 +362,82 @@ export class GitHubStorageDriver {
   }
 
   /**
-   * Idempotently delete a remote resource. HTTP 404 is treated as success.
+   * Idempotently delete a remote resource (serialized via write queue). HTTP 404 is treated as success.
    * @param {string} path
    * @param {{ sha?: string, message?: string, signal?: AbortSignal }} [options]
    */
-  async deleteResource(path, options = {}) {
-    const cleanPath = this._normalizePath(path);
-    let targetSha = options.sha || null;
+  deleteResource(path, options = {}) {
+    return this._enqueueWrite(async () => {
+      const cleanPath = this._normalizePath(path);
+      let targetSha = options.sha || null;
 
-    if (!targetSha) {
-      const metaUrl = this._buildContentsUrl(cleanPath, true);
-      const metaStart = performance.now();
-      const metaRes = await this._fetch(metaUrl, {
-        method: 'GET',
-        headers: this._buildHeaders('application/vnd.github+json'),
+      if (!targetSha) {
+        const metaUrl = this._buildContentsUrl(cleanPath, true);
+        const metaStart = performance.now();
+        const metaRes = await this._fetch(metaUrl, {
+          method: 'GET',
+          headers: this._buildHeaders('application/vnd.github+json'),
+          cache: 'no-store',
+          signal: options.signal
+        }, cleanPath);
+        const metaRtt = Math.round(performance.now() - metaStart);
+        const metaServerDate = this._parseServerDate(metaRes.headers.get('date'));
+
+        if (metaRes.status === 404) {
+          return { deleted: true, alreadyGone: true, serverDate: metaServerDate, rttMs: metaRtt };
+        }
+        if (!metaRes.ok) {
+          await this._throwHttpError(metaRes, cleanPath);
+        }
+        const metaJson = await metaRes.json();
+        targetSha = metaJson?.sha || null;
+        if (!targetSha) {
+          return { deleted: true, alreadyGone: true, serverDate: metaServerDate, rttMs: metaRtt };
+        }
+      }
+
+      const url = this._buildContentsUrl(cleanPath, false);
+      const startMs = performance.now();
+      const res = await this._fetch(url, {
+        method: 'DELETE',
+        headers: {
+          ...this._buildHeaders('application/vnd.github+json'),
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          message: options.message || `RoD resource delete: ${cleanPath}`,
+          sha: targetSha,
+          branch: this._branch
+        }),
         cache: 'no-store',
         signal: options.signal
       }, cleanPath);
-      const metaRtt = Math.round(performance.now() - metaStart);
-      const metaServerDate = this._parseServerDate(metaRes.headers.get('date'));
+      const rttMs = Math.round(performance.now() - startMs);
+      const headerDate = this._parseServerDate(res.headers.get('date'));
 
-      if (metaRes.status === 404) {
-        return { deleted: true, alreadyGone: true, serverDate: metaServerDate, rttMs: metaRtt };
+      if (res.status === 404) {
+        return { deleted: true, alreadyGone: true, serverDate: headerDate, rttMs };
       }
-      if (!metaRes.ok) {
-        await this._throwHttpError(metaRes, cleanPath);
+
+      if (!res.ok) {
+        await this._throwHttpError(res, cleanPath);
       }
-      const metaJson = await metaRes.json();
-      targetSha = metaJson?.sha || null;
-      if (!targetSha) {
-        return { deleted: true, alreadyGone: true, serverDate: metaServerDate, rttMs: metaRtt };
+
+      let commitDate = null;
+      try {
+        const json = await res.json();
+        commitDate = this._parseServerDate(json?.commit?.committer?.date || json?.commit?.author?.date);
+      } catch (_) {
+        commitDate = null;
       }
-    }
 
-    const url = this._buildContentsUrl(cleanPath, false);
-    const startMs = performance.now();
-    const res = await this._fetch(url, {
-      method: 'DELETE',
-      headers: {
-        ...this._buildHeaders('application/vnd.github+json'),
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        message: options.message || `RoD resource delete: ${cleanPath}`,
-        sha: targetSha,
-        branch: this._branch
-      }),
-      cache: 'no-store',
-      signal: options.signal
-    }, cleanPath);
-    const rttMs = Math.round(performance.now() - startMs);
-    const headerDate = this._parseServerDate(res.headers.get('date'));
-
-    if (res.status === 404) {
-      return { deleted: true, alreadyGone: true, serverDate: headerDate, rttMs };
-    }
-
-    if (!res.ok) {
-      await this._throwHttpError(res, cleanPath);
-    }
-
-    let commitDate = null;
-    try {
-      const json = await res.json();
-      commitDate = this._parseServerDate(json?.commit?.committer?.date || json?.commit?.author?.date);
-    } catch (_) {
-      commitDate = null;
-    }
-
-    return {
-      deleted: true,
-      alreadyGone: false,
-      serverDate: headerDate ?? commitDate,
-      rttMs
-    };
+      return {
+        deleted: true,
+        alreadyGone: false,
+        serverDate: headerDate ?? commitDate,
+        rttMs
+      };
+    });
   }
 
   /**
@@ -491,10 +510,7 @@ export class GitHubStorageDriver {
     return Number.isFinite(ms) ? ms : null;
   }
 
-  /**
-   * Safely parse a CORS-exposed header from xhr.getAllResponseHeaders() without triggering console warnings.
-   * @private
-   */
+  /** @private */
   _parseHeaderFromRaw(rawHeaders, headerName) {
     if (!rawHeaders) return null;
     const regex = new RegExp(`^${headerName}:\\s*(.+)$`, 'im');
