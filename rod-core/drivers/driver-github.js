@@ -6,6 +6,7 @@
  * - cache: 'no-store' + dynamic _t query parameter on all reads
  * - If-None-Match ETag 304 zero-quota sniffing
  * - Native XMLHttpRequest for real upload/download percentage progress
+ * - CORS-safe header extraction via getAllResponseHeaders() + commit.committer.date clock fallback
  * - Transparent Base64 handling + raw media type support for >1MB binaries
  * - Idempotent delete (HTTP 404 treated as deleted: true, alreadyGone: true)
  */
@@ -158,17 +159,19 @@ export class GitHubStorageDriver {
       signal: options.signal
     }, cleanPath);
     const rttMs = Math.round(performance.now() - startMs);
-    const serverDate = this._parseServerDate(res.headers.get('date'));
+    const headerDate = this._parseServerDate(res.headers.get('date'));
 
     if (!res.ok) {
       await this._throwHttpError(res, cleanPath, { treat422ShaAsConflict: true });
     }
 
     const json = await res.json();
+    const commitDate = this._parseServerDate(json?.commit?.committer?.date || json?.commit?.author?.date);
+
     return {
       sha: json?.content?.sha || '',
       etag: res.headers.get('etag') || null,
-      serverDate,
+      serverDate: headerDate ?? commitDate,
       rttMs
     };
   }
@@ -272,7 +275,7 @@ export class GitHubStorageDriver {
       path: cleanPath
     });
     const rttMs = Math.round(performance.now() - startMs);
-    const serverDate = this._parseServerDate(xhrResult.dateHeader);
+    const headerDate = this._parseServerDate(xhrResult.dateHeader);
 
     if (xhrResult.status < 200 || xhrResult.status >= 300) {
       this._throwXhrError(xhrResult.status, xhrResult.responseText, cleanPath, true);
@@ -285,9 +288,11 @@ export class GitHubStorageDriver {
       parsed = null;
     }
 
+    const commitDate = this._parseServerDate(parsed?.commit?.committer?.date || parsed?.commit?.author?.date);
+
     return {
       sha: parsed?.content?.sha || '',
-      serverDate,
+      serverDate: headerDate ?? commitDate,
       rttMs
     };
   }
@@ -390,20 +395,28 @@ export class GitHubStorageDriver {
       signal: options.signal
     }, cleanPath);
     const rttMs = Math.round(performance.now() - startMs);
-    const serverDate = this._parseServerDate(res.headers.get('date'));
+    const headerDate = this._parseServerDate(res.headers.get('date'));
 
     if (res.status === 404) {
-      return { deleted: true, alreadyGone: true, serverDate, rttMs };
+      return { deleted: true, alreadyGone: true, serverDate: headerDate, rttMs };
     }
 
     if (!res.ok) {
       await this._throwHttpError(res, cleanPath);
     }
 
+    let commitDate = null;
+    try {
+      const json = await res.json();
+      commitDate = this._parseServerDate(json?.commit?.committer?.date || json?.commit?.author?.date);
+    } catch (_) {
+      commitDate = null;
+    }
+
     return {
       deleted: true,
       alreadyGone: false,
-      serverDate,
+      serverDate: headerDate ?? commitDate,
       rttMs
     };
   }
@@ -472,10 +485,21 @@ export class GitHubStorageDriver {
   }
 
   /** @private */
-  _parseServerDate(dateHeader) {
-    if (!dateHeader) return null;
-    const ms = Date.parse(dateHeader);
+  _parseServerDate(dateStr) {
+    if (!dateStr) return null;
+    const ms = Date.parse(dateStr);
     return Number.isFinite(ms) ? ms : null;
+  }
+
+  /**
+   * Safely parse a CORS-exposed header from xhr.getAllResponseHeaders() without triggering console warnings.
+   * @private
+   */
+  _parseHeaderFromRaw(rawHeaders, headerName) {
+    if (!rawHeaders) return null;
+    const regex = new RegExp(`^${headerName}:\\s*(.+)$`, 'im');
+    const match = rawHeaders.match(regex);
+    return match ? match[1].trim() : null;
   }
 
   /** @private */
@@ -586,8 +610,9 @@ export class GitHubStorageDriver {
         let dateHeader = null;
         let etagHeader = null;
         try {
-          dateHeader = xhr.getResponseHeader('date');
-          etagHeader = xhr.getResponseHeader('etag');
+          const rawHeaders = xhr.getAllResponseHeaders();
+          dateHeader = this._parseHeaderFromRaw(rawHeaders, 'date');
+          etagHeader = this._parseHeaderFromRaw(rawHeaders, 'etag');
         } catch (_) {
           // Ignore header read restrictions
         }
